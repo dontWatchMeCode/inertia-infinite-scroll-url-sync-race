@@ -1,5 +1,5 @@
 import { h } from 'vue'
-import { InfiniteScroll, router } from '@inertiajs/vue3'
+import { InfiniteScroll, Link, router } from '@inertiajs/vue3'
 
 export default {
   props: { items: Object, thread: Object, preserveUrl: Boolean },
@@ -13,6 +13,7 @@ export default {
 
     return () =>
       h('div', [
+        h(Link, { href: '/other', class: 'link', 'data-testid': 'other-link' }, () => 'Other page'),
         props.thread
           ? h('div', { class: 'panel', 'data-testid': 'thread-panel' }, props.thread.body)
           : null,

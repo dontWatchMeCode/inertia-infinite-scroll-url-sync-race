@@ -6,7 +6,8 @@
     "build": "esbuild client.js --bundle --splitting --format=esm --outdir=dist --entry-names=app --define:__RESOLVE_DELAY_MS__=${RESOLVE_DELAY_MS:-300} --define:process.env.NODE_ENV='\"production\"' --define:__VUE_OPTIONS_API__=true --define:__VUE_PROD_DEVTOOLS__=false --define:__VUE_PROD_HYDRATION_MISMATCH_DETAILS__=false",
     "start": "node server.js",
     "test": "npm run build && playwright test",
-    "sweep": "RESOLVE_DELAY_MS=0 npm run build && node sweep.js"
+    "sweep": "RESOLVE_DELAY_MS=0 npm run build && node sweep.js",
+    "slow-network": "RESOLVE_DELAY_MS=0 npm run build && node slow-network.js"
   },
   "devDependencies": {
     "@playwright/test": "1.65.2",

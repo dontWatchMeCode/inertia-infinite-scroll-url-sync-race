@@ -6,11 +6,11 @@ import { createInertiaApp } from '@inertiajs/vue3'
 const RESOLVE_DELAY_MS = __RESOLVE_DELAY_MS__
 
 createInertiaApp({
-  resolve: async () => {
+  resolve: async (name) => {
     if (RESOLVE_DELAY_MS > 0) {
       await new Promise((resolve) => setTimeout(resolve, RESOLVE_DELAY_MS))
     }
-    return (await import('./inbox.js')).default
+    return (await (name === 'Other' ? import('./other.js') : import('./inbox.js'))).default
   },
   setup({ el, App, props, plugin }) {
     createApp({ render: () => h(App, props) }).use(plugin).mount(el)

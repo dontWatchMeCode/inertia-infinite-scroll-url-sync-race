@@ -17,6 +17,10 @@ const itemsFor = (page) =>
   })
 
 function buildPage(req, url) {
+  if (url.pathname === '/other') {
+    return { component: 'Other', url: '/other', version: VERSION, props: { errors: {} }, clearHistory: false, encryptHistory: false }
+  }
+
   const partialComponent = req.headers['x-inertia-partial-component']
   const partialData = req.headers['x-inertia-partial-data']
   const isPartial = partialComponent === 'Inbox' && partialData !== undefined
@@ -67,6 +71,7 @@ const html = (page) => `<!doctype html>
 <style>
   body { margin: 0; font-family: sans-serif; }
   .item { height: 60px; border-bottom: 1px solid #ccc; padding: 8px; box-sizing: border-box; cursor: pointer; }
+  .link { position: fixed; bottom: 0; left: 0; padding: 8px; background: #eef; }
   .panel { position: fixed; top: 0; right: 0; width: 300px; padding: 16px; background: #ffe; border: 2px solid #cc0; }
 </style>
 </head>
@@ -84,7 +89,7 @@ createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/javascript' })
     return res.end(readFileSync(new URL(`./dist${url.pathname}`, import.meta.url)))
   }
-  if (url.pathname !== '/' && url.pathname !== '/preserve-url') {
+  if (!['/', '/preserve-url', '/other'].includes(url.pathname)) {
     res.writeHead(404)
     return res.end()
   }
