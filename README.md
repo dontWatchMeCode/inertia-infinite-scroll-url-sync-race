@@ -28,7 +28,7 @@ playwright.config.js
 npm install
 npx playwright install chromium
 npm test                                     # build + start server + run tests
-npm test -- --repeat-each=10                 # show it is deterministic
+npm test -- --repeat-each=10                  # repeat each test 10 times
 npm run sweep                                # no artificial delay, about 5 minutes
 CPU=6 npm run sweep                          # same, with 6x CPU throttling
 npm run slow-network                         # no artificial delay, navigation on Slow 4G
@@ -54,9 +54,9 @@ The `thread` partial reload is applied: the panel shows `Thread 35 body` and the
 
 ## Actual
 
-The server responds with `thread`, but the response is never applied. The panel never opens and the URL ends up as `/?page=2` (the `thread` param is gone). No error, no retry. Without the delay, sometimes only the URL is lost.
+The server responds with `thread`, but the response is never applied. The panel never opens and the URL ends up as `/?page=2`, with no error or retry. Without the delay, the panel can open and still lose `thread=35` from the URL.
 
-The link isn't followed: the list stays on screen and the URL ends up as `/?page=2`.
+The link starts a visit, but `/other` never renders. The list stays on screen and the URL ends up as `/?page=2`.
 
 With `preserve-url` the same flow works.
 
@@ -85,17 +85,17 @@ npm test -- --grep 'client-side push'
 
 `npm test` delays the app's `resolve` callback by 300 ms so the race is deterministic. Inertia is not patched.
 
-`npm run sweep` removes the delay and uses a plain `import()` of an already loaded component. It clicks 235-254 ms after scrolling, around the 250 ms debounce, 100 runs in total:
+`npm run sweep` removes the delay and uses a plain `import()` of an already loaded component. It schedules clicks 235–254 ms after scrolling and checks the panel and URL 800 ms after the scheduled click. There are 100 runs per throttling setting:
 
-| | OK | response dropped | only URL lost |
+| | OK | panel didn't open | only URL lost |
 | --- | --- | --- | --- |
 | no throttling | 96 | 2 | 2 |
 | 6x CPU throttling | 54 | 36 | 10 |
 
 These are from one machine and the counts vary. The clicks are timed to hit the race, so these are not rates to expect in real use.
 
-`npm run slow-network` clicks the link and scrolls to page 2 half a second later, while the new page's component is still downloading on a simulated Slow 4G connection. The link isn't followed in 10 of 10 runs; with `preserve-url` it is followed in 10 of 10.
+On simulated Slow 4G, `npm run slow-network` clicks the link, then scrolls to the already-loaded page 2 after 500 ms. The debounced URL sync can run before the destination component resolves. At the 3.5-second check, the list was still on screen in 10 of 10 runs; with `preserve-url`, `/other` had rendered in 10 of 10.
 
 ## Possible fixes
 
-The [five prototypes](prototypes/README.md) compare fixes inside Inertia. They’re experiments, not polished PRs. The main decision is whether to change only infinite-scroll URL sync or also change the timing or precedence of app-initiated visits. I’d start with the infinite-scroll-only patch and am happy to open a PR once maintainers weigh in.
+The [five prototype patches](prototypes/README.md) test different fixes. The choice is whether to change only infinite-scroll URL sync or also change when app-initiated visits run. I’d start with the infinite-scroll-only patch. If that scope sounds right, I’m happy to open a PR.
