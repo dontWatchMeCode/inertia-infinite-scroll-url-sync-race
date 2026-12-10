@@ -1,0 +1,250 @@
+diff --git a/packages/core/src/infiniteScroll/queryString.ts b/packages/core/src/infiniteScroll/queryString.ts
+index 3b523ccc..06c2e3d7 100644
+--- a/packages/core/src/infiniteScroll/queryString.ts
++++ b/packages/core/src/infiniteScroll/queryString.ts
+@@ -1,17 +1,12 @@
+ import { hrefToUrl, router, urlHasProtocol, urlToString } from '..'
+ import debounce from '../debounce'
+ import { getElementsInViewportFromCollection } from '../domUtils'
+-import { page as currentPage } from './../page'
+ import Queue from './../queue'
+ import { getPageFromElement } from './elements'
+ 
+ // Shared queue among all instances to ensure URL updates are processed sequentially
+ const queue = new Queue<Promise<void>>()
+ 
+-let initialUrl: URL | null
+-let payloadUrl: URL | null
+-let initialUrlWasAbsolute: boolean | null = null
+-
+ /**
+  * As users scroll through infinite content, this system updates the URL to reflect
+  * which page they're currently viewing. It uses a "most visible page" calculation
+@@ -26,50 +21,31 @@ export const useInfiniteScrollQueryString = (options: {
+ 
+   const queuePageUpdate = (page: string) => {
+     queue
+-      .add(() => {
+-        return new Promise((resolve) => {
+-          if (!enabled) {
+-            initialUrl = payloadUrl = null
+-            return resolve()
+-          }
+-
+-          if (!initialUrl || !payloadUrl) {
+-            const currentPageUrl = currentPage.get().url
+-            initialUrl = hrefToUrl(currentPageUrl)
+-            payloadUrl = hrefToUrl(currentPageUrl)
+-            initialUrlWasAbsolute = urlHasProtocol(currentPageUrl)
+-          }
+-
+-          const pageName = options.getPageName()
+-          const searchParams = payloadUrl.searchParams
+-
+-          // Clean URLs: don't show ?page=1 in the URL, just remove the parameter entirely
+-          if (page === '1') {
+-            searchParams.delete(pageName)
+-          } else {
+-            searchParams.set(pageName, page)
+-          }
+-
+-          setTimeout(() => resolve())
+-        })
+-      })
++      .add(() => new Promise<void>((resolve) => setTimeout(resolve)))
+       .finally(() => {
+-        if (
+-          enabled &&
+-          initialUrl &&
+-          payloadUrl &&
+-          initialUrl.href !== payloadUrl.href &&
+-          initialUrlWasAbsolute !== null
+-        ) {
+-          // Update URL without triggering a page reload or affecting scroll position
+-          router.replace({
+-            url: urlToString(payloadUrl, initialUrlWasAbsolute),
+-            preserveScroll: true,
+-            preserveState: true,
+-          })
++        if (!enabled) {
++          return
+         }
+ 
+-        initialUrl = payloadUrl = initialUrlWasAbsolute = null
++        // Read the URL when the update is written, not when it was queued, so an
++        // update that landed in the meantime isn't overwritten with a stale URL
++        router.replace({
++          url: (currentUrl: string) => {
++            const url = hrefToUrl(currentUrl)
++            const pageName = options.getPageName()
++
++            // Clean URLs: don't show ?page=1 in the URL, just remove the parameter entirely
++            if (page === '1') {
++              url.searchParams.delete(pageName)
++            } else {
++              url.searchParams.set(pageName, page)
++            }
++
++            return urlToString(url, urlHasProtocol(currentUrl))
++          },
++          preserveScroll: true,
++          preserveState: true,
++        })
+       })
+   }
+ 
+diff --git a/packages/core/src/page.ts b/packages/core/src/page.ts
+index 1c6337b5..3d7dfc2e 100644
+--- a/packages/core/src/page.ts
++++ b/packages/core/src/page.ts
+@@ -27,6 +27,7 @@ class CurrentPage {
+   protected pendingOptimistics: { id: number; callback: (props: Page['props']) => Partial<Page['props']> | void }[] = []
+   protected optimisticCounter = 0
+   protected confirmedOptimisticId = 0
++  protected pendingSets = new Set<Promise<unknown>>()
+ 
+   public init<ComponentType = Component>({
+     initialPage,
+@@ -51,6 +52,44 @@ class CurrentPage {
+   }
+ 
+   public set(
++    page: Page,
++    options: {
++      replace?: boolean
++      preserveScroll?: boolean
++      preserveState?: boolean
++      viewTransition?: Visit['viewTransition']
++      cached?: boolean
++      initialRender?: boolean
++      clientSide?: boolean
++      visitId?: string
++      isCancelled?: () => boolean
++      onCommit?: () => void
++    } = {},
++  ): Promise<void> {
++    return this.trackPendingSet(this.applyPage(page, options))
++  }
++
++  /**
++   * Resolves once the page applications in flight have settled, including ones
++   * that started while waiting. Used by client-side visits to yield to a response
++   * instead of cancelling it.
++   */
++  public async waitForPendingSet(): Promise<void> {
++    while (this.pendingSets.size > 0) {
++      await Promise.allSettled(Array.from(this.pendingSets))
++    }
++  }
++
++  protected trackPendingSet<T>(applying: Promise<T>): Promise<T> {
++    this.pendingSets.add(applying)
++
++    const forget = () => this.pendingSets.delete(applying)
++    applying.then(forget, forget)
++
++    return applying
++  }
++
++  protected applyPage(
+     page: Page,
+     {
+       replace = false,
+@@ -209,12 +248,14 @@ class CurrentPage {
+     // A restored history entry supersedes any page update still resolving its component
+     this.componentId = {}
+ 
+-    return this.resolve(page.component, page).then((component) => {
+-      this.cleared = false
+-      this.assignPage(page)
+-      history.setCurrent(page)
+-      return this.swap({ component, page, preserveState, viewTransition: false })
+-    })
++    return this.trackPendingSet(
++      this.resolve(page.component, page).then((component) => {
++        this.cleared = false
++        this.assignPage(page)
++        history.setCurrent(page)
++        return this.swap({ component, page, preserveState, viewTransition: false })
++      }),
++    )
+   }
+ 
+   public clear(): void {
+diff --git a/packages/core/src/router.ts b/packages/core/src/router.ts
+index 629281c7..e4dc65f2 100644
+--- a/packages/core/src/router.ts
++++ b/packages/core/src/router.ts
+@@ -572,6 +572,32 @@ export class Router {
+   protected performClientVisit<TProps = Page['props']>(
+     params: ClientSideVisitOptions<TProps>,
+     { replace = false }: { replace?: boolean } = {},
++  ): Promise<void> {
++    const expected = currentPage.get()
++    const staysOnPage = !params.component || params.component === expected.component
++
++    // A replace updates the page we're on, so let a visit that is still applying
++    // finish first instead of cancelling it: the response wins.
++    const settled = replace && staysOnPage ? currentPage.waitForPendingSet() : Promise.resolve()
++
++    return settled.then(() => {
++      const applied = currentPage.get()
++      const navigatedAway =
++        applied.component !== expected.component || hrefToUrl(applied.url).pathname !== hrefToUrl(expected.url).pathname
++
++      if (replace && staysOnPage && navigatedAway) {
++        // A visit navigated away while we waited, so our page would be stale
++        params.onFinish?.(params)
++        return
++      }
++
++      return this.applyClientVisit(params, { replace })
++    })
++  }
++
++  protected applyClientVisit<TProps = Page['props']>(
++    params: ClientSideVisitOptions<TProps>,
++    { replace = false }: { replace?: boolean } = {},
+   ): Promise<void> {
+     const current = currentPage.get()
+ 
+@@ -592,12 +618,25 @@ export class Router {
+ 
+     const flash = typeof params.flash === 'function' ? params.flash(current.flash) : params.flash
+ 
+-    const { viewTransition, preserveFlash, onError, onFinish, onFlash, onSuccess, ...pageParams } = params
++    const {
++      viewTransition,
++      preserveFlash,
++      onError,
++      onFinish,
++      onFlash,
++      onSuccess,
++      url: urlOption,
++      ...pageParams
++    } = params
++
++    // The URL can depend on the page as it is when the visit runs, not when it was queued
++    const url = typeof urlOption === 'function' ? urlOption(current.url) : urlOption
+ 
+     const page = {
+       ...current,
+       clearHistory: false,
+       ...pageParams,
++      ...(url !== undefined ? { url } : {}),
+       flash: preserveFlash ? current.flash : (flash ?? {}),
+       props: props as Page['props'],
+     }
+diff --git a/packages/core/src/types.ts b/packages/core/src/types.ts
+index 12e82aa9..4ca8b1d3 100644
+--- a/packages/core/src/types.ts
++++ b/packages/core/src/types.ts
+@@ -380,7 +380,7 @@ export type ScrollRegion = {
+ 
+ export interface ClientSideVisitOptions<TProps = Page['props']> {
+   component?: Page['component']
+-  url?: Page['url']
++  url?: Page['url'] | ((currentUrl: Page['url']) => Page['url'])
+   props?: ((props: TProps, onceProps: Partial<TProps>) => PageProps) | PageProps
+   flash?: ((flash: FlashData) => PageFlashData) | PageFlashData
+   clearHistory?: Page['clearHistory']

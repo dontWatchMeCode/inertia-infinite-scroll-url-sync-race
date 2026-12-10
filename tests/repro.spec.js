@@ -32,4 +32,22 @@ for (const [label, path] of [
     await expect(page.getByTestId('other-page')).toBeVisible({ timeout: 3000 })
     await expect(page).toHaveURL(/\/other$/)
   })
+
+  test(`client-side push keeps its query parameter (${label})`, async ({ page }) => {
+    await scrollToPageTwo(page, path)
+    const visitRequests = []
+    page.on('request', (request) => {
+      if (request.headers()['x-inertia']) {
+        visitRequests.push(request.url())
+      }
+    })
+
+    await page.getByRole('button', { name: 'Switch to tab 2' }).click()
+
+    await expect(page).toHaveURL((url) =>
+      url.searchParams.get('tab') === '2' &&
+      url.searchParams.get('page') === (path === '/' ? '2' : null),
+    )
+    expect(visitRequests).toEqual([])
+  })
 }

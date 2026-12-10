@@ -1,0 +1,289 @@
+diff --git a/packages/core/src/history.ts b/packages/core/src/history.ts
+index f4a1a202..2cfd8fe1 100644
+--- a/packages/core/src/history.ts
++++ b/packages/core/src/history.ts
+@@ -5,6 +5,7 @@ import { page as currentPage } from './page'
+ import Queue from './queue'
+ import { SessionStorage } from './sessionStorage'
+ import { Page, ScrollRegion } from './types'
++import { hrefToUrl, urlHasProtocol, urlToString } from './url'
+ 
+ const isServer = typeof window === 'undefined'
+ const queue = new Queue<Promise<void>>()
+@@ -202,6 +203,35 @@ class History {
+     })
+   }
+ 
++  /**
++   * Update the current history entry's URL without visiting a page. The URL is
++   * computed when the queued write runs, so it builds on whatever URL is current
++   * then instead of overwriting a newer one. The page data written is the current
++   * page at that moment, so a response applied in the meantime isn't replaced by
++   * an outdated copy.
++   */
++  public replaceUrl(updateUrl: (url: URL) => URL): Promise<void> {
++    if (isServer) {
++      return Promise.resolve()
++    }
++
++    return queue.add(() => {
++      const page = currentPage.getWithoutFlashData()
++      const url = urlToString(updateUrl(hrefToUrl(page.url)), urlHasProtocol(page.url))
++
++      if (url === page.url) {
++        return Promise.resolve()
++      }
++
++      const pageWithUrl = { ...page, url }
++
++      currentPage.merge({ url })
++      this.current = pageWithUrl
++
++      return this.getPageData(pageWithUrl).then((data) => this.doReplaceState({ page: data }, url))
++    })
++  }
++
+   protected isHistoryThrottleError(error: unknown): error is Error & { name: 'SecurityError' } {
+     return (
+       error instanceof Error &&
+diff --git a/packages/core/src/infiniteScroll/queryString.ts b/packages/core/src/infiniteScroll/queryString.ts
+index 3b523ccc..31dcbcdc 100644
+--- a/packages/core/src/infiniteScroll/queryString.ts
++++ b/packages/core/src/infiniteScroll/queryString.ts
+@@ -1,4 +1,3 @@
+-import { hrefToUrl, router, urlHasProtocol, urlToString } from '..'
+ import debounce from '../debounce'
+ import { getElementsInViewportFromCollection } from '../domUtils'
+ import { page as currentPage } from './../page'
+@@ -8,10 +7,6 @@ import { getPageFromElement } from './elements'
+ // Shared queue among all instances to ensure URL updates are processed sequentially
+ const queue = new Queue<Promise<void>>()
+ 
+-let initialUrl: URL | null
+-let payloadUrl: URL | null
+-let initialUrlWasAbsolute: boolean | null = null
+-
+ /**
+  * As users scroll through infinite content, this system updates the URL to reflect
+  * which page they're currently viewing. It uses a "most visible page" calculation
+@@ -23,54 +18,45 @@ export const useInfiniteScrollQueryString = (options: {
+   shouldPreserveUrl: () => boolean
+ }) => {
+   let enabled = true
++  let latestPage: string | null = null
+ 
+   const queuePageUpdate = (page: string) => {
++    latestPage = page
++
+     queue
+       .add(() => {
+-        return new Promise((resolve) => {
++        return new Promise<void>((resolve) => {
+           if (!enabled) {
+-            initialUrl = payloadUrl = null
+             return resolve()
+           }
+ 
+-          if (!initialUrl || !payloadUrl) {
+-            const currentPageUrl = currentPage.get().url
+-            initialUrl = hrefToUrl(currentPageUrl)
+-            payloadUrl = hrefToUrl(currentPageUrl)
+-            initialUrlWasAbsolute = urlHasProtocol(currentPageUrl)
+-          }
++          setTimeout(resolve)
++        })
++      })
++      .finally(() => {
++        const page = latestPage
++        latestPage = null
+ 
+-          const pageName = options.getPageName()
+-          const searchParams = payloadUrl.searchParams
++        if (!enabled || page === null || options.shouldPreserveUrl()) {
++          return
++        }
++
++        const pageName = options.getPageName()
+ 
++        // Only the URL changes, so this never cancels an in-flight response. The
++        // URL is read when the update is written, not here, so a visit that
++        // finishes in between isn't overwritten with an older URL.
++        currentPage.updateUrl((url) => {
+           // Clean URLs: don't show ?page=1 in the URL, just remove the parameter entirely
+           if (page === '1') {
+-            searchParams.delete(pageName)
++            url.searchParams.delete(pageName)
+           } else {
+-            searchParams.set(pageName, page)
++            url.searchParams.set(pageName, page)
+           }
+ 
+-          setTimeout(() => resolve())
++          return url
+         })
+       })
+-      .finally(() => {
+-        if (
+-          enabled &&
+-          initialUrl &&
+-          payloadUrl &&
+-          initialUrl.href !== payloadUrl.href &&
+-          initialUrlWasAbsolute !== null
+-        ) {
+-          // Update URL without triggering a page reload or affecting scroll position
+-          router.replace({
+-            url: urlToString(payloadUrl, initialUrlWasAbsolute),
+-            preserveScroll: true,
+-            preserveState: true,
+-          })
+-        }
+-
+-        initialUrl = payloadUrl = initialUrlWasAbsolute = null
+-      })
+   }
+ 
+   // Debounced to avoid excessive URL updates during fast scrolling
+diff --git a/packages/core/src/page.ts b/packages/core/src/page.ts
+index 1c6337b5..014b2f87 100644
+--- a/packages/core/src/page.ts
++++ b/packages/core/src/page.ts
+@@ -1,12 +1,13 @@
+ import { cloneDeep } from 'es-toolkit'
+ import { get, set } from 'es-toolkit/compat'
+ import { eventHandler } from './eventHandler'
+-import { fireNavigateEvent } from './events'
++import { fireClientVisitEvent, fireNavigateEvent } from './events'
+ import { history } from './history'
+ import { prefetchedRequests } from './prefetched'
+ import { setPendingDeferredProps } from './propRefreshes'
+ import { Scroll } from './scroll'
+ import { Component, FlashData, Page, PageEvent, PageHandler, PageResolver, RouterInitParams, Visit } from './types'
++import { uid } from './uid'
+ import { hrefToUrl, isSameUrlWithoutHash } from './url'
+ 
+ class CurrentPage {
+@@ -15,6 +16,9 @@ class CurrentPage {
+   protected resolveComponent!: PageResolver
+   protected onFlashCallback?: (flash: Page['flash']) => void
+   protected componentId = {}
++  protected currentComponent?: Component
++  protected pendingPageUpdates = new Set<Promise<void>>()
++  protected pageUpdateVersion = 0
+   protected listeners: {
+     event: PageEvent
+     callback: VoidFunction
+@@ -76,6 +80,8 @@ class CurrentPage {
+       onCommit?: () => void
+     } = {},
+   ): Promise<void> {
++    this.pageUpdateVersion++
++
+     const previousPendingDeferredProps = this.pendingDeferredProps
+ 
+     // A client-side visit copies the current page's deferred props, which that
+@@ -106,7 +112,7 @@ class CurrentPage {
+       prefetchedRequests.removeAll()
+     }
+ 
+-    return this.resolve(page.component, page).then((component) => {
++    const operation = this.resolve(page.component, page).then((component) => {
+       if (componentId !== this.componentId || isCancelled()) {
+         // A newer page may still load our deferred props, but those of a cancelled visit shouldn't outlive it
+         if (isCancelled() && this.pendingDeferredProps === pendingDeferredProps) {
+@@ -196,6 +202,24 @@ class CurrentPage {
+         })
+       })
+     })
++
++    this.trackPageUpdate(operation)
++
++    return operation
++  }
++
++  /**
++   * A URL-only update waits for page updates that are still being applied
++   * instead of racing them, so it is tracked until it settles.
++   */
++  protected trackPageUpdate(operation: Promise<unknown>): void {
++    const settled = operation.then(
++      () => {},
++      () => {},
++    )
++
++    this.pendingPageUpdates.add(settled)
++    settled.then(() => this.pendingPageUpdates.delete(settled))
+   }
+ 
+   public setQuietly(
+@@ -208,13 +232,18 @@ class CurrentPage {
+   ) {
+     // A restored history entry supersedes any page update still resolving its component
+     this.componentId = {}
++    this.pageUpdateVersion++
+ 
+-    return this.resolve(page.component, page).then((component) => {
++    const operation = this.resolve(page.component, page).then((component) => {
+       this.cleared = false
+       this.assignPage(page)
+       history.setCurrent(page)
+       return this.swap({ component, page, preserveState, viewTransition: false })
+     })
++
++    this.trackPageUpdate(operation)
++
++    return operation
+   }
+ 
+   public clear(): void {
+@@ -282,6 +311,42 @@ class CurrentPage {
+     }
+   }
+ 
++  /**
++   * Change the current URL without visiting a page. Unlike `set()`, this never
++   * resets `componentId`, so it can't cancel a response that is still resolving.
++   */
++  public updateUrl(updateUrl: (url: URL) => URL): void {
++    const startingPath = hrefToUrl(this.page.url).pathname
++    const pageUpdateVersion = this.pageUpdateVersion
++    const pendingPageUpdates = [...this.pendingPageUpdates]
++    const visitId = uid()
++
++    Promise.all(pendingPageUpdates).then(() => {
++      // A newer page update started in the meantime, so its URL wins
++      if (this.pageUpdateVersion !== pageUpdateVersion) {
++        return
++      }
++
++      // The visit (or the back button) left the page this URL update belongs to
++      if (typeof window !== 'undefined' && window.location.pathname !== startingPath) {
++        return
++      }
++
++      return history.replaceUrl(updateUrl).then(() => {
++        if (this.currentComponent) {
++          this.swap({
++            component: this.currentComponent,
++            page: this.page,
++            preserveState: true,
++            viewTransition: false,
++          })
++        }
++
++        fireClientVisitEvent(this.page, { replace: true, visitId })
++      })
++    })
++  }
++
+   public remember(data: Page['rememberedState']): void {
+     this.page.rememberedState = data
+   }
+@@ -299,6 +364,8 @@ class CurrentPage {
+     viewTransition: Visit['viewTransition']
+     initialRender?: boolean
+   }): Promise<unknown> {
++    this.currentComponent = component
++
+     const doSwap = () => this.swapComponent({ component, page, preserveState, initialRender })
+ 
+     if (!viewTransition || !document?.startViewTransition || document.visibilityState === 'hidden') {

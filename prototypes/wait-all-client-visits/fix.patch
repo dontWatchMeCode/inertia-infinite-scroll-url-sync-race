@@ -1,0 +1,229 @@
+diff --git a/packages/core/src/infiniteScroll/queryString.ts b/packages/core/src/infiniteScroll/queryString.ts
+index 3b523ccc..72244f70 100644
+--- a/packages/core/src/infiniteScroll/queryString.ts
++++ b/packages/core/src/infiniteScroll/queryString.ts
+@@ -8,10 +8,6 @@ import { getPageFromElement } from './elements'
+ // Shared queue among all instances to ensure URL updates are processed sequentially
+ const queue = new Queue<Promise<void>>()
+ 
+-let initialUrl: URL | null
+-let payloadUrl: URL | null
+-let initialUrlWasAbsolute: boolean | null = null
+-
+ /**
+  * As users scroll through infinite content, this system updates the URL to reflect
+  * which page they're currently viewing. It uses a "most visible page" calculation
+@@ -25,52 +21,40 @@ export const useInfiniteScrollQueryString = (options: {
+   let enabled = true
+ 
+   const queuePageUpdate = (page: string) => {
+-    queue
+-      .add(() => {
+-        return new Promise((resolve) => {
+-          if (!enabled) {
+-            initialUrl = payloadUrl = null
+-            return resolve()
+-          }
+-
+-          if (!initialUrl || !payloadUrl) {
+-            const currentPageUrl = currentPage.get().url
+-            initialUrl = hrefToUrl(currentPageUrl)
+-            payloadUrl = hrefToUrl(currentPageUrl)
+-            initialUrlWasAbsolute = urlHasProtocol(currentPageUrl)
+-          }
+-
+-          const pageName = options.getPageName()
+-          const searchParams = payloadUrl.searchParams
+-
+-          // Clean URLs: don't show ?page=1 in the URL, just remove the parameter entirely
+-          if (page === '1') {
+-            searchParams.delete(pageName)
+-          } else {
+-            searchParams.set(pageName, page)
+-          }
+-
+-          setTimeout(() => resolve())
+-        })
+-      })
+-      .finally(() => {
+-        if (
+-          enabled &&
+-          initialUrl &&
+-          payloadUrl &&
+-          initialUrl.href !== payloadUrl.href &&
+-          initialUrlWasAbsolute !== null
+-        ) {
+-          // Update URL without triggering a page reload or affecting scroll position
+-          router.replace({
+-            url: urlToString(payloadUrl, initialUrlWasAbsolute),
+-            preserveScroll: true,
+-            preserveState: true,
+-          })
+-        }
+-
+-        initialUrl = payloadUrl = initialUrlWasAbsolute = null
++    queue.add(async () => {
++      await new Promise((resolve) => setTimeout(resolve))
++
++      // A response that is still being applied owns the current page, so wait for it
++      // before reading the URL. It is read and written in the same tick below.
++      await currentPage.waitForPendingUpdate()
++
++      if (!enabled) {
++        return
++      }
++
++      const currentPageUrl = currentPage.get().url
++      const initialUrl = hrefToUrl(currentPageUrl)
++      const payloadUrl = hrefToUrl(currentPageUrl)
++      const searchParams = payloadUrl.searchParams
++
++      // Clean URLs: don't show ?page=1 in the URL, just remove the parameter entirely
++      if (page === '1') {
++        searchParams.delete(options.getPageName())
++      } else {
++        searchParams.set(options.getPageName(), page)
++      }
++
++      if (initialUrl.href === payloadUrl.href) {
++        return
++      }
++
++      // Update URL without triggering a page reload or affecting scroll position
++      router.replace({
++        url: urlToString(payloadUrl, urlHasProtocol(currentPageUrl)),
++        preserveScroll: true,
++        preserveState: true,
+       })
++    })
+   }
+ 
+   // Debounced to avoid excessive URL updates during fast scrolling
+diff --git a/packages/core/src/page.ts b/packages/core/src/page.ts
+index 1c6337b5..d6b2f27f 100644
+--- a/packages/core/src/page.ts
++++ b/packages/core/src/page.ts
+@@ -9,6 +9,8 @@ import { Scroll } from './scroll'
+ import { Component, FlashData, Page, PageEvent, PageHandler, PageResolver, RouterInitParams, Visit } from './types'
+ import { hrefToUrl, isSameUrlWithoutHash } from './url'
+ 
++const noop = () => {}
++
+ class CurrentPage {
+   protected page!: Page
+   protected swapComponent!: PageHandler<any>
+@@ -27,6 +29,8 @@ class CurrentPage {
+   protected pendingOptimistics: { id: number; callback: (props: Page['props']) => Partial<Page['props']> | void }[] = []
+   protected optimisticCounter = 0
+   protected confirmedOptimisticId = 0
++  protected pendingUpdates: Promise<unknown> = Promise.resolve()
++  protected pendingInPlaceUpdates: Promise<unknown> = Promise.resolve()
+ 
+   public init<ComponentType = Component>({
+     initialPage,
+@@ -77,6 +81,7 @@ class CurrentPage {
+     } = {},
+   ): Promise<void> {
+     const previousPendingDeferredProps = this.pendingDeferredProps
++    const inPlace = this.isTheSame(page)
+ 
+     // A client-side visit copies the current page's deferred props, which that
+     // page already requested
+@@ -106,7 +111,7 @@ class CurrentPage {
+       prefetchedRequests.removeAll()
+     }
+ 
+-    return this.resolve(page.component, page).then((component) => {
++    const update = this.resolve(page.component, page).then((component) => {
+       if (componentId !== this.componentId || isCancelled()) {
+         // A newer page may still load our deferred props, but those of a cancelled visit shouldn't outlive it
+         if (isCancelled() && this.pendingDeferredProps === pendingDeferredProps) {
+@@ -196,6 +201,8 @@ class CurrentPage {
+         })
+       })
+     })
++
++    return this.trackUpdate(update, inPlace)
+   }
+ 
+   public setQuietly(
+@@ -209,12 +216,58 @@ class CurrentPage {
+     // A restored history entry supersedes any page update still resolving its component
+     this.componentId = {}
+ 
+-    return this.resolve(page.component, page).then((component) => {
++    const update = this.resolve(page.component, page).then((component) => {
+       this.cleared = false
+       this.assignPage(page)
+       history.setCurrent(page)
+       return this.swap({ component, page, preserveState, viewTransition: false })
+     })
++
++    return this.trackUpdate(update, false)
++  }
++
++  /**
++   * Keeps the page updates that are still being applied in single chains, so a client visit can wait
++   * for them before it copies the current page. Updates that stay on the same component are tracked
++   * separately: a client visit waits for those, while a navigation away is a newer action that wins.
++   * A failed update still lets the chain continue.
++   */
++  protected trackUpdate<T>(update: Promise<T>, inPlace: boolean): Promise<T> {
++    const settled = update.then(noop, noop)
++
++    this.pendingUpdates = this.pendingUpdates.then(
++      () => settled,
++      () => settled,
++    )
++
++    if (inPlace) {
++      this.pendingInPlaceUpdates = this.pendingInPlaceUpdates.then(
++        () => settled,
++        () => settled,
++      )
++    }
++
++    return update
++  }
++
++  /**
++   * Waits until no update is left, including updates that are added while waiting.
++   */
++  protected async waitForChain(pending: () => Promise<unknown>): Promise<void> {
++    let current: Promise<unknown>
++
++    do {
++      current = pending()
++      await current.then(noop, noop)
++    } while (current !== pending())
++  }
++
++  public waitForPendingUpdate(): Promise<void> {
++    return this.waitForChain(() => this.pendingUpdates)
++  }
++
++  public waitForInPlaceUpdate(): Promise<void> {
++    return this.waitForChain(() => this.pendingInPlaceUpdates)
+   }
+ 
+   public clear(): void {
+diff --git a/packages/core/src/router.ts b/packages/core/src/router.ts
+index 629281c7..d82baf41 100644
+--- a/packages/core/src/router.ts
++++ b/packages/core/src/router.ts
+@@ -569,10 +569,14 @@ export class Router {
+     this.clientVisitQueue.add(() => this.performClientVisit(params, { replace }))
+   }
+ 
+-  protected performClientVisit<TProps = Page['props']>(
++  protected async performClientVisit<TProps = Page['props']>(
+     params: ClientSideVisitOptions<TProps>,
+     { replace = false }: { replace?: boolean } = {},
+   ): Promise<void> {
++    // A response that is still being applied to this page owns it: wait for it to commit
++    // (or give up) so this visit copies the page it ends up showing instead of a stale one.
++    await currentPage.waitForInPlaceUpdate()
++
+     const current = currentPage.get()
+ 
+     const onceProps =

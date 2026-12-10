@@ -13,7 +13,17 @@ export default {
 
     return () =>
       h('div', [
-        h(Link, { href: '/other', class: 'link', 'data-testid': 'other-link' }, () => 'Other page'),
+        h('div', { class: 'link' }, [
+          h(Link, { href: '/other', 'data-testid': 'other-link' }, () => 'Other page'),
+          h('button', {
+            type: 'button',
+            onClick: () => router.push({
+              url: `${window.location.pathname}?tab=2`,
+              preserveScroll: true,
+              preserveState: true,
+            }),
+          }, 'Switch to tab 2'),
+        ]),
         props.thread
           ? h('div', { class: 'panel', 'data-testid': 'thread-panel' }, props.thread.body)
           : null,

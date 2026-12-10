@@ -1,0 +1,233 @@
+diff --git a/packages/core/src/page.ts b/packages/core/src/page.ts
+index 1c6337b5..ea3936c4 100644
+--- a/packages/core/src/page.ts
++++ b/packages/core/src/page.ts
+@@ -7,7 +7,42 @@ import { prefetchedRequests } from './prefetched'
+ import { setPendingDeferredProps } from './propRefreshes'
+ import { Scroll } from './scroll'
+ import { Component, FlashData, Page, PageEvent, PageHandler, PageResolver, RouterInitParams, Visit } from './types'
+-import { hrefToUrl, isSameUrlWithoutHash } from './url'
++import { hrefToUrl, isSameUrlWithoutHash, urlHasProtocol, urlToString } from './url'
++
++/**
++ * Applies the URL change from `from` to `to` onto `base`. Used by URL-only
++ * client visits, which are re-based on whatever page is current when they're
++ * applied instead of overwriting it with an older copy.
++ */
++const applyUrlUpdate = (base: URL, from: URL, to: URL): URL => {
++  const merged = hrefToUrl(base)
++
++  if (from.pathname !== to.pathname) {
++    merged.pathname = to.pathname
++  }
++
++  // Re-assert the values in `to`, even when they match `from`: an update that
++  // was computed before another page landed still describes what it wants shown.
++  const toKeys = new Set(to.searchParams.keys())
++
++  toKeys.forEach((key) => {
++    merged.searchParams.delete(key)
++    to.searchParams.getAll(key).forEach((value) => merged.searchParams.append(key, value))
++  })
++
++  // Only remove parameters the update itself removed, never ones added after it was made
++  new Set(from.searchParams.keys()).forEach((key) => {
++    if (!toKeys.has(key)) {
++      merged.searchParams.delete(key)
++    }
++  })
++
++  if (from.hash !== to.hash) {
++    merged.hash = to.hash
++  }
++
++  return merged
++}
+ 
+ class CurrentPage {
+   protected page!: Page
+@@ -27,6 +62,8 @@ class CurrentPage {
+   protected pendingOptimistics: { id: number; callback: (props: Page['props']) => Partial<Page['props']> | void }[] = []
+   protected optimisticCounter = 0
+   protected confirmedOptimisticId = 0
++  // The latest regular page update, so URL-only updates can wait for it to commit
++  protected pendingSet: Promise<void> | null = null
+ 
+   public init<ComponentType = Component>({
+     initialPage,
+@@ -60,6 +97,8 @@ class CurrentPage {
+       cached = false,
+       initialRender = false,
+       clientSide = false,
++      urlOnly = false,
++      urlBase,
+       visitId,
+       isCancelled = () => false,
+       onCommit = () => {},
+@@ -71,11 +110,17 @@ class CurrentPage {
+       cached?: boolean
+       initialRender?: boolean
+       clientSide?: boolean
++      urlOnly?: boolean
++      urlBase?: string
+       visitId?: string
+       isCancelled?: () => boolean
+       onCommit?: () => void
+     } = {},
+   ): Promise<void> {
++    if (clientSide && urlOnly) {
++      return this.setUrlOnly(page, { urlBase, preserveScroll, preserveState, viewTransition, onCommit })
++    }
++
+     const previousPendingDeferredProps = this.pendingDeferredProps
+ 
+     // A client-side visit copies the current page's deferred props, which that
+@@ -106,7 +151,7 @@ class CurrentPage {
+       prefetchedRequests.removeAll()
+     }
+ 
+-    return this.resolve(page.component, page).then((component) => {
++    const setPromise = this.resolve(page.component, page).then((component) => {
+       if (componentId !== this.componentId || isCancelled()) {
+         // A newer page may still load our deferred props, but those of a cancelled visit shouldn't outlive it
+         if (isCancelled() && this.pendingDeferredProps === pendingDeferredProps) {
+@@ -196,6 +241,89 @@ class CurrentPage {
+         })
+       })
+     })
++
++    // URL-only updates wait for this update to commit before re-basing on the new page
++    this.pendingSet = setPromise.then(
++      () => {},
++      () => {},
++    )
++
++    return setPromise
++  }
++
++  protected setUrlOnly(
++    page: Page,
++    {
++      urlBase,
++      preserveScroll = false,
++      preserveState = false,
++      viewTransition = false,
++      onCommit = () => {},
++    }: {
++      urlBase?: string
++      preserveScroll?: boolean
++      preserveState?: boolean
++      viewTransition?: Visit['viewTransition']
++      onCommit?: () => void
++    } = {},
++  ): Promise<void> {
++    // The page this update was made for. A newer regular update changes the
++    // componentId, and one that commits another component leaves us stale.
++    const componentId = this.componentId
++    const originComponent = this.page.component
++    // The URL the update was computed against, captured when it was requested
++    const from = hrefToUrl(urlBase ?? this.page.url)
++    const to = hrefToUrl(page.url)
++    const pendingSet = this.pendingSet
++
++    return (pendingSet ?? Promise.resolve())
++      .catch(() => {})
++      .then(() => {
++        if (componentId !== this.componentId || this.page.component !== originComponent) {
++          return
++        }
++
++        const currentUrl = this.page.url
++        const url = urlToString(applyUrlUpdate(hrefToUrl(currentUrl), from, to), urlHasProtocol(currentUrl))
++
++        if (url === currentUrl) {
++          return
++        }
++
++        const nextPage: Page = { ...this.page, url }
++
++        return this.resolve(nextPage.component, nextPage).then((component) => {
++          if (componentId !== this.componentId || this.page.component !== originComponent) {
++            return
++          }
++
++          onCommit()
++
++          const isServer = typeof window === 'undefined'
++          const scrollRegions = !isServer && preserveScroll ? Scroll.getScrollRegions() : []
++
++          // A new page replaces the one we booted on, so restore() must stop falling back to its state
++          history.clearInitialState(history.rememberedState)
++
++          return new Promise<void>((resolve) => history.replaceState({ ...nextPage, flash: {} }, resolve)).then(() => {
++            this.cleared = false
++            this.assignPage(nextPage)
++
++            return this.swap({
++              component,
++              page: nextPage,
++              preserveState,
++              viewTransition,
++            }).then(() => {
++              if (preserveScroll) {
++                window.requestAnimationFrame(() => Scroll.restoreScrollRegions(scrollRegions))
++              } else {
++                Scroll.reset()
++              }
++            })
++          })
++        })
++      })
+   }
+ 
+   public setQuietly(
+diff --git a/packages/core/src/router.ts b/packages/core/src/router.ts
+index 629281c7..12490dec 100644
+--- a/packages/core/src/router.ts
++++ b/packages/core/src/router.ts
+@@ -566,12 +566,16 @@ export class Router {
+     params: ClientSideVisitOptions<TProps>,
+     { replace = false }: { replace?: boolean } = {},
+   ): void {
+-    this.clientVisitQueue.add(() => this.performClientVisit(params, { replace }))
++    // Captured now, not when the queued visit runs: the URL the caller built its
++    // target from is the one still current, even if an earlier visit commits first.
++    const urlBase = currentPage.get().url
++
++    this.clientVisitQueue.add(() => this.performClientVisit(params, { replace, urlBase }))
+   }
+ 
+   protected performClientVisit<TProps = Page['props']>(
+     params: ClientSideVisitOptions<TProps>,
+-    { replace = false }: { replace?: boolean } = {},
++    { replace = false, urlBase }: { replace?: boolean; urlBase?: string } = {},
+   ): Promise<void> {
+     const current = currentPage.get()
+ 
+@@ -612,6 +616,17 @@ export class Router {
+     const preserveScroll = RequestParams.resolvePreserveOption(params.preserveScroll ?? false, page)
+     const preserveState = RequestParams.resolvePreserveOption(params.preserveState ?? false, page)
+ 
++    // A replace that only changes the URL is a weak update: it must not cancel a
++    // pending page update, and it is re-based on whatever page is current when applied.
++    const urlOnly =
++      replace &&
++      params.url !== undefined &&
++      params.props === undefined &&
++      params.component === undefined &&
++      params.flash === undefined &&
++      params.clearHistory === undefined &&
++      params.encryptHistory === undefined
++
+     const visitId = this.createVisitId()
+ 
+     const currentPageUrl = hrefToUrl(current.url)
+@@ -627,6 +642,8 @@ export class Router {
+         preserveState,
+         viewTransition,
+         clientSide: true,
++        urlOnly,
++        urlBase,
+         visitId,
+       })
+       .then(() => {

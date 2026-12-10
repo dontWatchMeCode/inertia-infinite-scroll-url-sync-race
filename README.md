@@ -66,8 +66,20 @@ Results (`npm test -- --repeat-each=10`, 3.11.0):
 | --- | --- |
 | partial reload, without `preserve-url` | 10 / 10 failed |
 | link, without `preserve-url` | 10 / 10 failed |
+| client-side push, without `preserve-url` | 10 / 10 failed |
 | partial reload, control with `preserve-url` | 10 / 10 passed |
 | link, control with `preserve-url` | 10 / 10 passed |
+| client-side push, control with `preserve-url` | 10 / 10 passed |
+
+## Client-side visit
+
+The “Switch to tab 2” button calls `router.push()` with `?tab=2`. Click it just after scrolling to page 2. The expected URL contains both `tab=2` and `page=2`, but Inertia can end up at `/?page=2` instead. With `preserve-url`, the URL keeps `?tab=2`.
+
+Once page 2 is loaded, neither the push nor the URL sync needs a server request. A fix that waits only for server responses can therefore miss this case.
+
+```sh
+npm test -- --grep 'client-side push'
+```
 
 ## Without the delay
 
@@ -83,3 +95,7 @@ Results (`npm test -- --repeat-each=10`, 3.11.0):
 These are from one machine and the counts vary. The clicks are timed to hit the race, so these are not rates to expect in real use.
 
 `npm run slow-network` clicks the link and scrolls to page 2 half a second later, while the new page's component is still downloading on a simulated Slow 4G connection. The link isn't followed in 10 of 10 runs; with `preserve-url` it is followed in 10 of 10.
+
+## Possible fixes
+
+The [five prototypes](prototypes/README.md) compare fixes inside Inertia. They’re experiments, not polished PRs. The main decision is whether to change only infinite-scroll URL sync or also change the timing or precedence of app-initiated visits. I’d start with the infinite-scroll-only patch and am happy to open a PR once maintainers weigh in.

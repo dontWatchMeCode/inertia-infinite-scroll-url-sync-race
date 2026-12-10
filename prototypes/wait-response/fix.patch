@@ -1,0 +1,194 @@
+diff --git a/packages/core/src/eventHandler.ts b/packages/core/src/eventHandler.ts
+index 7a421353..8d845cab 100644
+--- a/packages/core/src/eventHandler.ts
++++ b/packages/core/src/eventHandler.ts
+@@ -9,6 +9,10 @@ import { GlobalEvent, GlobalEventNames, GlobalEventResult, InternalEvent } from
+ import { hrefToUrl } from './url'
+ 
+ class EventHandler {
++  // True from a popstate until the restored page has been swapped in, so other
++  // work (like the infinite scroll URL sync) can tell a Back is still in flight
++  public isRestoringHistory = false
++
+   protected internalListeners: {
+     event: InternalEvent
+     listener: (...args: any[]) => void
+@@ -105,6 +109,8 @@ class EventHandler {
+     // so a response that arrives in the meantime can't replace the restored page
+     router.cancelAll({ prefetch: false })
+ 
++    this.isRestoringHistory = true
++
+     history
+       .decrypt(state.page)
+       .then((data) => {
+@@ -113,7 +119,7 @@ class EventHandler {
+           return
+         }
+ 
+-        currentPage.setQuietly(data, { preserveState: false }).then(() => {
++        return currentPage.setQuietly(data, { preserveState: false }).then(() => {
+           Scroll.restore(history.getScrollRegions())
+           fireNavigateEvent(currentPage.get(), { type: 'history' })
+ 
+@@ -136,6 +142,9 @@ class EventHandler {
+       .catch(() => {
+         this.onMissingHistoryItem()
+       })
++      .finally(() => {
++        this.isRestoringHistory = false
++      })
+   }
+ }
+ 
+diff --git a/packages/core/src/infiniteScroll/queryString.ts b/packages/core/src/infiniteScroll/queryString.ts
+index 3b523ccc..a35c7fd8 100644
+--- a/packages/core/src/infiniteScroll/queryString.ts
++++ b/packages/core/src/infiniteScroll/queryString.ts
+@@ -1,17 +1,15 @@
+ import { hrefToUrl, router, urlHasProtocol, urlToString } from '..'
+ import debounce from '../debounce'
+ import { getElementsInViewportFromCollection } from '../domUtils'
++import { eventHandler } from '../eventHandler'
+ import { page as currentPage } from './../page'
++import { whenResponsesSettled } from './../response'
+ import Queue from './../queue'
+ import { getPageFromElement } from './elements'
+ 
+ // Shared queue among all instances to ensure URL updates are processed sequentially
+ const queue = new Queue<Promise<void>>()
+ 
+-let initialUrl: URL | null
+-let payloadUrl: URL | null
+-let initialUrlWasAbsolute: boolean | null = null
+-
+ /**
+  * As users scroll through infinite content, this system updates the URL to reflect
+  * which page they're currently viewing. It uses a "most visible page" calculation
+@@ -25,52 +23,48 @@ export const useInfiniteScrollQueryString = (options: {
+   let enabled = true
+ 
+   const queuePageUpdate = (page: string) => {
+-    queue
+-      .add(() => {
+-        return new Promise((resolve) => {
+-          if (!enabled) {
+-            initialUrl = payloadUrl = null
+-            return resolve()
+-          }
+-
+-          if (!initialUrl || !payloadUrl) {
+-            const currentPageUrl = currentPage.get().url
+-            initialUrl = hrefToUrl(currentPageUrl)
+-            payloadUrl = hrefToUrl(currentPageUrl)
+-            initialUrlWasAbsolute = urlHasProtocol(currentPageUrl)
+-          }
+-
+-          const pageName = options.getPageName()
+-          const searchParams = payloadUrl.searchParams
+-
+-          // Clean URLs: don't show ?page=1 in the URL, just remove the parameter entirely
+-          if (page === '1') {
+-            searchParams.delete(pageName)
+-          } else {
+-            searchParams.set(pageName, page)
+-          }
+-
+-          setTimeout(() => resolve())
+-        })
+-      })
+-      .finally(() => {
+-        if (
+-          enabled &&
+-          initialUrl &&
+-          payloadUrl &&
+-          initialUrl.href !== payloadUrl.href &&
+-          initialUrlWasAbsolute !== null
+-        ) {
+-          // Update URL without triggering a page reload or affecting scroll position
+-          router.replace({
+-            url: urlToString(payloadUrl, initialUrlWasAbsolute),
+-            preserveScroll: true,
+-            preserveState: true,
+-          })
+-        }
+-
+-        initialUrl = payloadUrl = initialUrlWasAbsolute = null
++    queue.add(async () => {
++      if (!enabled) {
++        return
++      }
++
++      // A response that's still being applied (or a client visit that's still
++      // resolving) will set the URL itself, so let it finish before reading it.
++      // A response that fails to apply shouldn't stop the URL sync
++      await whenResponsesSettled().catch(() => {})
++      await router.whenClientVisitsSettled().catch(() => {})
++
++      // The component may have been unmounted, or the user may have left the
++      // page, while we were waiting. A Back that's still restoring its entry
++      // also counts as leaving: its URL is already in the address bar but the
++      // page it restores hasn't been swapped in yet.
++      if (!enabled || eventHandler.isRestoringHistory) {
++        return
++      }
++
++      const currentUrl = currentPage.get().url
++      const url = hrefToUrl(currentUrl)
++      const pageName = options.getPageName()
++
++      // Clean URLs: don't show ?page=1 in the URL, just remove the parameter entirely
++      if (page === '1') {
++        url.searchParams.delete(pageName)
++      } else {
++        url.searchParams.set(pageName, page)
++      }
++
++      if (url.href === hrefToUrl(currentUrl).href) {
++        return
++      }
++
++      // No await between reading the URL and replacing it, so a newer URL can't
++      // be written over in the meantime.
++      router.replace({
++        url: urlToString(url, urlHasProtocol(currentUrl)),
++        preserveScroll: true,
++        preserveState: true,
+       })
++    })
+   }
+ 
+   // Debounced to avoid excessive URL updates during fast scrolling
+diff --git a/packages/core/src/response.ts b/packages/core/src/response.ts
+index f1e3602a..dc6af0b4 100644
+--- a/packages/core/src/response.ts
++++ b/packages/core/src/response.ts
+@@ -26,6 +26,13 @@ import { hrefToUrl, isSameUrlWithoutHash, isSameUrlWithoutQueryOrHash, setHashIf
+ 
+ const queue = new Queue<Promise<boolean | void>>()
+ 
++/**
++ * Resolves once every response that is being applied has finished. Responses are
++ * processed one at a time, so waiting on the queue also waits on the ones added
++ * while we're waiting.
++ */
++export const whenResponsesSettled = (): Promise<void> => queue.process()
++
+ export class Response {
+   protected wasPrefetched = false
+   protected processed = false
+diff --git a/packages/core/src/router.ts b/packages/core/src/router.ts
+index 629281c7..7ed7d917 100644
+--- a/packages/core/src/router.ts
++++ b/packages/core/src/router.ts
+@@ -469,6 +469,10 @@ export class Router {
+     return history.decrypt()
+   }
+ 
++  public whenClientVisitsSettled(): Promise<void> {
++    return this.clientVisitQueue.process()
++  }
++
+   public resolveComponent(component: string, page?: Page): Promise<Component> {
+     return currentPage.resolve(component, page)
+   }
